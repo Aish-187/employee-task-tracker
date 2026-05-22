@@ -1,0 +1,180 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ main, dev ]
+
+env:
+  JAVA_VERSION: "17"
+  IMAGE_NAME: employee-task-tracker
+
+jobs:
+  # ============================================================
+  # Job 1: Lint → Build → Test → Coverage Gate
+  # ============================================================
+  ci:
+    name: Build · Test · Coverage
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 2. Set up JDK
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+          cache: maven
+
+      # 3. Lint (Checkstyle) - run validate phase
+      - name: Run Checkstyle lint
+        run: mvn validate --no-transfer-progress
+
+      # 4. Maven build + unit tests
+      - name: Run Maven build and tests
+        run: mvn test --no-transfer-progress
+
+      # 5. Generate JaCoCo coverage report
+      - name: Generate coverage report
+        run: mvn jacoco:report --no-transfer-progress
+
+      # 6. Enforce minimum 75% coverage (fails build if below threshold)
+      - name: Enforce coverage gate (≥75%)
+        run: mvn verify --no-transfer-progress -DskipTests
+
+      # 7. Upload coverage report as artifact
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/
+
+      # 8. Build Docker image
+      - name: Build Docker image
+        run: |
+          BUILD_NUMBER=${{ github.run_number }}
+          GIT_SHA=$(echo ${{ github.sha }} | cut -c1-7)
+          VERSION="1.0.0"
+          IMAGE_TAG="${VERSION}-build${BUILD_NUMBER}-${GIT_SHA}"
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> $GITHUB_ENV
+          docker build \
+            --build-arg BUILD_NUMBER=${BUILD_NUMBER} \
+            -t ${{ env.IMAGE_NAME }}:${IMAGE_TAG} \
+            -t ${{ env.IMAGE_NAME }}:latest \
+            .
+
+      # 9. Tag image with version info
+      - name: Report image tags
+        run: |
+          echo "Built image: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}"
+          echo "Also tagged: ${{ env.IMAGE_NAME }}:latest"
+
+  # ============================================================
+  # Job 2: CD – Deploy on merge to main
+  # ============================================================
+  cd:
+    name: Deploy · Staging
+    runs-on: ubuntu-latest
+    needs: ci
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+          cache: maven
+
+      - name: Package fat JAR
+        run: mvn package -DskipTests --no-transfer-progress
+
+      - name: Build production Docker image
+        run: |
+          BUILD_NUMBER=${{ github.run_number }}
+          GIT_SHA=$(echo ${{ github.sha }} | cut -c1-7)
+          VERSION="1.0.0"
+          IMAGE_TAG="${VERSION}-build${BUILD_NUMBER}-${GIT_SHA}"
+          echo "DEPLOY_TAG=${IMAGE_TAG}" >> $GITHUB_ENV
+
+          # Keep previous tag for rollback
+          PREV_TAG=$(docker images ${{ env.IMAGE_NAME }} --format "{{.Tag}}" | grep -v latest | head -1 || echo "none")
+          echo "ROLLBACK_TAG=${PREV_TAG}" >> $GITHUB_ENV
+
+          docker build \
+            -t ${{ env.IMAGE_NAME }}:${IMAGE_TAG} \
+            -t ${{ env.IMAGE_NAME }}:latest \
+            .
+
+      - name: Stop existing container
+        run: |
+          docker stop task-tracker-app 2>/dev/null || true
+          docker rm   task-tracker-app 2>/dev/null || true
+
+      - name: Deploy new container
+        run: |
+          docker run -d \
+            --name task-tracker-app \
+            --restart unless-stopped \
+            -e APP_ENV=staging \
+            -e APP_VERSION=${{ env.DEPLOY_TAG }} \
+            ${{ env.IMAGE_NAME }}:${{ env.DEPLOY_TAG }}
+          echo "Deployed ${{ env.IMAGE_NAME }}:${{ env.DEPLOY_TAG }}"
+
+      - name: Log deployment result
+        run: |
+          echo "=== Deployment Summary ==="
+          echo "Image   : ${{ env.IMAGE_NAME }}:${{ env.DEPLOY_TAG }}"
+          echo "Rollback: ${{ env.IMAGE_NAME }}:${{ env.ROLLBACK_TAG }}"
+          echo "Run     : ${{ github.run_number }}"
+          echo "Commit  : ${{ github.sha }}"
+          echo "Branch  : ${{ github.ref_name }}"
+          docker ps --filter name=task-tracker-app
+
+  # ============================================================
+  # Job 3: CD (dev branch) – dev environment deploy
+  # ============================================================
+  cd-dev:
+    name: Deploy · Dev
+    runs-on: ubuntu-latest
+    needs: ci
+    if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+          cache: maven
+
+      - name: Package fat JAR
+        run: mvn package -DskipTests --no-transfer-progress
+
+      - name: Build dev Docker image
+        run: |
+          IMAGE_TAG="dev-build${{ github.run_number }}"
+          echo "DEV_TAG=${IMAGE_TAG}" >> $GITHUB_ENV
+          docker build -t ${{ env.IMAGE_NAME }}:${IMAGE_TAG} .
+
+      - name: Deploy dev container
+        run: |
+          docker stop task-tracker-dev 2>/dev/null || true
+          docker rm   task-tracker-dev 2>/dev/null || true
+          docker run -d \
+            --name task-tracker-dev \
+            -e APP_ENV=development \
+            ${{ env.IMAGE_NAME }}:${{ env.DEV_TAG }}
+          echo "Dev deployed: ${{ env.IMAGE_NAME }}:${{ env.DEV_TAG }}"
