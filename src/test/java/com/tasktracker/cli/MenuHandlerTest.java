@@ -27,12 +27,12 @@ import static org.mockito.Mockito.*;
 @ExtendWith(MockitoExtension.class)
 @DisplayName("MenuHandler – Mocked Service Tests")
 class MenuHandlerTest {
-
+ 
     @Mock
     private TaskService taskService;
 
     private Task sampleTask;
-
+//This function will run before every test case
     @BeforeEach
     void setUp() {
         sampleTask = new TaskBuilder()
